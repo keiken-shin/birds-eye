@@ -824,11 +824,21 @@ impl IndexWriter {
 
     pub fn duplicate_groups(&self, limit: usize) -> Result<Vec<DuplicateGroupSummary>, IndexError> {
         let mut statement = self.connection.prepare(
-            "SELECT dg.id, dg.size, COUNT(dgf.file_id), dg.reclaimable_bytes, dg.confidence
+            // Counted from the files that are still there, so a group leaves this
+            // list as soon as it is cleaned and not at the next scan.
+            "SELECT dg.id, dg.size, live.copies, live.spare, dg.confidence
              FROM duplicate_groups dg
-             JOIN duplicate_group_files dgf ON dgf.group_id = dg.id
-             GROUP BY dg.id
-             ORDER BY dg.reclaimable_bytes DESC
+             JOIN (
+               SELECT dgf.group_id AS group_id,
+                      COUNT(*) AS copies,
+                      SUM(files.size) - MAX(files.size) AS spare
+               FROM duplicate_group_files dgf
+               JOIN files ON files.id = dgf.file_id
+               WHERE files.deleted_at IS NULL
+               GROUP BY dgf.group_id
+               HAVING COUNT(*) > 1
+             ) live ON live.group_id = dg.id
+             ORDER BY live.spare DESC, dg.id
              LIMIT ?1",
         )?;
         let rows = statement.query_map(params![limit as i64], |row| {
@@ -843,18 +853,11 @@ impl IndexWriter {
         })?;
         let mut groups = rows.collect::<Result<Vec<_>, _>>().map_err(IndexError::from)?;
 
+        let shown = serde_json::json!(groups.iter().map(|group| group.id).collect::<Vec<_>>()).to_string();
         // A few member paths per group, in one pass — enough for the Board to
         // relate duplicate groups to findings without a per-group fetch.
         let mut sample_statement = self.connection.prepare(
-            "WITH top_groups AS (
-               SELECT dg.id
-               FROM duplicate_groups dg
-               JOIN duplicate_group_files dgf ON dgf.group_id = dg.id
-               GROUP BY dg.id
-               ORDER BY dg.reclaimable_bytes DESC
-               LIMIT ?1
-             ),
-             ranked AS (
+            "WITH ranked AS (
                SELECT dgf.group_id AS group_id,
                       files.path AS path,
                       ROW_NUMBER() OVER (
@@ -864,12 +867,12 @@ impl IndexWriter {
                FROM duplicate_group_files dgf
                JOIN files ON files.id = dgf.file_id
                WHERE files.deleted_at IS NULL
-                 AND dgf.group_id IN (SELECT id FROM top_groups)
+                 AND dgf.group_id IN (SELECT value FROM json_each(?1))
              )
              SELECT group_id, path FROM ranked WHERE rank <= ?2 ORDER BY group_id, rank",
         )?;
         let sample_rows = sample_statement
-            .query_map(params![limit as i64, SAMPLE_PATHS_PER_GROUP], |row| {
+            .query_map(params![shown, SAMPLE_PATHS_PER_GROUP], |row| {
                 Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1646,6 +1649,41 @@ mod tests {
     use crate::scanner::{ScanEvent, ScanOptions, Scanner};
     use std::fs::{self, File};
     use std::io::Write;
+
+    /// Cleaned copies used to keep their group in the list until the next scan,
+    /// in the way of the groups below it.
+    #[test]
+    fn a_cleaned_group_leaves_the_list_at_once() {
+        let writer = IndexWriter::open_in_memory().expect("open");
+        writer
+            .connection()
+            .execute_batch(
+                "INSERT INTO folders (id, path, name, depth, indexed_at) VALUES (1, '/r', 'r', 0, 0);
+                 INSERT INTO files (id, folder_id, path, name, size, indexed_at) VALUES
+                   (1, 1, '/r/a1', 'a1', 100, 0), (2, 1, '/r/a2', 'a2', 100, 0),
+                   (3, 1, '/r/b1', 'b1', 40, 0), (4, 1, '/r/b2', 'b2', 40, 0), (5, 1, '/r/b3', 'b3', 40, 0);
+                 INSERT INTO duplicate_groups (id, size, confidence, reclaimable_bytes, created_at)
+                   VALUES (1, 100, 1.0, 100, 0), (2, 40, 1.0, 80, 0);
+                 INSERT INTO duplicate_group_files (group_id, file_id)
+                   VALUES (1, 1), (1, 2), (2, 3), (2, 4), (2, 5);",
+            )
+            .expect("seed");
+        let list = |limit| -> Vec<(i64, i64, i64, usize)> {
+            writer
+                .duplicate_groups(limit)
+                .expect("groups")
+                .iter()
+                .map(|g| (g.id, g.file_count, g.reclaimable_bytes, g.sample_paths.len()))
+                .collect()
+        };
+        assert_eq!(list(1), vec![(1, 2, 100, 2)]);
+
+        writer.connection().execute("UPDATE files SET deleted_at = 1 WHERE id IN (2, 3)", []).unwrap();
+        assert_eq!(list(1), vec![(2, 2, 40, 2)], "the next group moves up");
+
+        writer.connection().execute("UPDATE files SET deleted_at = NULL WHERE id = 2", []).unwrap();
+        assert_eq!(list(9).len(), 2, "undo brings the group back");
+    }
 
     #[test]
     fn writes_scan_events_to_sqlite() {

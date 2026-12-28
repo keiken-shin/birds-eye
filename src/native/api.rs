@@ -10,7 +10,7 @@ use crate::ontology::cleanup::executor::{
     execute_plan_with, CleanupResult, SystemTrasher, Trasher, DEFAULT_RETENTION_DAYS,
 };
 use crate::ontology::cleanup::plans::{candidates_for_plan, create_plan, CleanupScope};
-use crate::ontology::cleanup::path_guard;
+use crate::ontology::cleanup::{copy_guard, path_guard};
 use crate::ontology::cleanup::predicate::{is_admissible, list_all_candidates};
 use crate::ontology::cleanup::restore::{recently_cleaned, restore_with, CleanupLogEntry, SystemRestorer};
 use crate::ontology::cleanup::CleanupCandidate;
@@ -157,12 +157,18 @@ pub struct TrashFilesRequest {
     /// the UI stays honest until the next rescan.
     #[serde(default)]
     pub index_path: Option<PathBuf>,
+    /// The person was told that no other copy stays, and said yes.
+    #[serde(default)]
+    pub last_copy_ok: bool,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct TrashFailure {
     pub path: String,
     pub reason: String,
+    /// True when only the copy check said no. Ask the person, then send the path
+    /// again with `last_copy_ok`.
+    pub can_confirm: bool,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -273,7 +279,11 @@ pub fn trash_files(request: TrashFilesRequest) -> TrashFilesResponse {
 
 fn trash_files_with(request: TrashFilesRequest, trasher: &dyn Trasher) -> TrashFilesResponse {
     let mut failed = Vec::new();
-    let mut trashed = Vec::new();
+    let mut trashed: Vec<String> = Vec::new();
+    // Folders first, so a copy that leaves inside one no longer counts as a copy
+    // that stays.
+    let mut paths = request.paths.clone();
+    paths.sort_by_key(|path| !Path::new(path).is_dir());
 
     // The path guard asks one question of every path: is this inside the folder
     // that was scanned? No index means no answer, and no answer means no.
@@ -284,35 +294,40 @@ fn trash_files_with(request: TrashFilesRequest, trasher: &dyn Trasher) -> TrashF
         .as_ref()
         .filter(|index_path| index_path.exists())
         .and_then(|index_path| crate::index::open_index_connection(index_path).ok());
+    let no_scan = || "the scan this came from could not be opened, so nothing was removed".to_owned();
+    let known = conn.as_ref().and_then(|conn| copy_guard::other_copies(conn, &paths).ok());
     let mut refused: HashMap<String, String> = HashMap::new();
-    for path in &request.paths {
-        let reason = match &conn {
-            Some(conn) => path_guard::refusal(conn, Path::new(path)),
-            None => Some("the scan this came from could not be opened, so nothing was removed".to_owned()),
+    for path in &paths {
+        let reason = match (&conn, &known) {
+            (Some(conn), Some(_)) => path_guard::refusal(conn, Path::new(path)),
+            _ => Some(no_scan()),
         };
         if let Some(reason) = reason {
             refused.insert(path.clone(), reason);
         }
     }
     drop(conn);
+    let copies = known.unwrap_or_default();
 
     // We call delete() per path (not delete_all) so one failure does not abort the rest.
-    for path in &request.paths {
-        if let Some(reason) = refused.get(path) {
-            failed.push(TrashFailure {
-                path: path.clone(),
-                reason: reason.clone(),
-            });
-            continue;
-        }
-        if let Err(reason) = trasher.send_to_trash(Path::new(path)) {
-            failed.push(TrashFailure {
-                path: path.clone(),
-                reason,
-            });
+    // The copy check runs right before each removal, so when every copy is picked
+    // the last one stays.
+    for path in &paths {
+        let kept = || match copies.get(path) {
+            Some(others) if !request.last_copy_ok => copy_guard::refusal(path, others, &trashed),
+            _ => None,
+        };
+        let (reason, can_confirm) = if let Some(reason) = refused.remove(path) {
+            (reason, false)
+        } else if let Some(reason) = kept() {
+            (reason, true)
+        } else if let Err(reason) = trasher.send_to_trash(Path::new(path)) {
+            (reason, false)
         } else {
             trashed.push(path.clone());
-        }
+            continue;
+        };
+        failed.push(TrashFailure { path: path.clone(), reason, can_confirm });
     }
     if let Some(index_path) = &request.index_path {
         mark_deleted_in_index(index_path, &trashed);
@@ -514,7 +529,7 @@ fn verify_copy(from: &Path, copy: &Path) -> std::io::Result<()> {
     }
 }
 
-fn same_bytes(left: &Path, right: &Path) -> std::io::Result<bool> {
+pub(crate) fn same_bytes(left: &Path, right: &Path) -> std::io::Result<bool> {
     use std::io::Read;
     const BLOCK: u64 = 128 * 1024;
     let (mut left, mut right) = (std::fs::File::open(left)?, std::fs::File::open(right)?);
@@ -2205,6 +2220,7 @@ mod tests {
     #[test]
     fn trash_files_nonexistent_path_is_recorded_as_failure() {
         let response = trash_files(TrashFilesRequest {
+            last_copy_ok: false,
             paths: vec!["/this/path/does/not/exist/xyz.bin".to_owned()],
             index_path: None,
         });
@@ -2271,24 +2287,82 @@ mod tests {
 
         let witness = WitnessTrasher::default();
         let response = trash_files_with(
-            TrashFilesRequest { paths: paths.clone(), index_path: Some(index_path) },
+            TrashFilesRequest { paths: paths.clone(), index_path: Some(index_path), last_copy_ok: true },
             &witness,
         );
         assert_eq!(*witness.0.borrow(), vec![inside.clone()]);
-        let refused: Vec<&str> = response.failed.iter().map(|f| f.path.as_str()).collect();
-        assert_eq!(refused, bad.iter().map(String::as_str).collect::<Vec<_>>());
+        let refused: std::collections::HashSet<&str> = response.failed.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(refused, bad.iter().map(String::as_str).collect());
+        assert!(response.failed.iter().all(|f| !f.can_confirm), "nobody can say yes to these");
 
         // With no scan to check against, nothing at all goes.
         for index_path in [None, Some(root.join("missing.sqlite"))] {
             let witness = WitnessTrasher::default();
             let response = trash_files_with(
-                TrashFilesRequest { paths: paths.clone(), index_path },
+                TrashFilesRequest { paths: paths.clone(), index_path, last_copy_ok: true },
                 &witness,
             );
             assert!(witness.0.borrow().is_empty());
             assert_eq!(response.failed.len(), paths.len());
         }
         assert!(!root.join("missing.sqlite").exists(), "asking must not create an index");
+        cleanup(&root);
+    }
+
+    /// Every copy is picked: the extra ones go, one stays and says why, and it
+    /// goes too when the person says yes.
+    #[test]
+    fn the_last_copy_stays_until_the_person_says_yes() {
+        let root = test_root("last-copy");
+        let index_path = root.join("index.sqlite");
+        let text = |name: &str| root.join(name).to_string_lossy().into_owned();
+        let [a, b, c, liar] = ["a", "b", "old/c", "liar"].map(text);
+        fs::create_dir_all(root.join("old")).unwrap();
+        for path in [&a, &b, &c] {
+            write_file(Path::new(path), b"same bytes");
+        }
+        write_file(Path::new(&liar), b"SAME BYTES");
+        drop(IndexWriter::open(&index_path).expect("create index"));
+        record_scan_of(&index_path, &root);
+        let conn = rusqlite::Connection::open(&index_path).unwrap();
+        conn.execute_batch(
+            "INSERT INTO folders (id, path, name, depth, indexed_at) VALUES (1, '/r', 'r', 0, 0);
+             INSERT INTO duplicate_groups (id, size, confidence, reclaimable_bytes, created_at)
+               VALUES (1, 10, 1.0, 20, 0), (2, 10, 1.0, 10, 0);",
+        )
+        .unwrap();
+        for (id, path, group) in [(1, &a, 1), (2, &b, 1), (3, &c, 1), (4, &liar, 2)] {
+            conn.execute(
+                "INSERT INTO files (id, folder_id, path, name, size, indexed_at) VALUES (?1, 1, ?2, 'n', 10, 0)",
+                rusqlite::params![id, path],
+            )
+            .unwrap();
+            conn.execute("INSERT INTO duplicate_group_files (group_id, file_id) VALUES (?1, ?2)", [group, id]).unwrap();
+        }
+        // The scan was wrong about these two: they only look like copies.
+        conn.execute("INSERT INTO duplicate_group_files (group_id, file_id) VALUES (2, 1)", []).unwrap();
+        drop(conn);
+
+        let remove = |paths: &[&String], last_copy_ok| {
+            let witness = WitnessTrasher::default();
+            let paths = paths.iter().map(|path| path.to_string()).collect();
+            let request = TrashFilesRequest { paths, index_path: Some(index_path.clone()), last_copy_ok };
+            let failed = trash_files_with(request, &witness).failed;
+            (witness.0.into_inner().len(), failed)
+        };
+
+        let (gone, kept) = remove(&[&liar], false);
+        assert_eq!((gone, kept.len()), (0, 1));
+        assert!(kept[0].reason.contains("not the same"), "{}", kept[0].reason);
+
+        // `c` leaves inside its folder, so it must not count as the copy that stays.
+        let old = text("old");
+        let (gone, kept) = remove(&[&a, &b, &old], false);
+        assert_eq!((gone, kept.len()), (2, 1));
+        assert_eq!((kept[0].path.as_str(), kept[0].can_confirm), (b.as_str(), true));
+        assert_eq!(kept[0].reason, "it is the last copy");
+
+        assert_eq!(remove(&[&b], true).0, 1, "their file, their choice");
         cleanup(&root);
     }
 

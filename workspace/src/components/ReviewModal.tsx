@@ -39,6 +39,12 @@ type PlanState = {
   totalBytes: number;
 };
 
+const reasonsOf = (failed: NativeTrashFailure[], between: string) =>
+  failed
+    .slice(0, 3)
+    .map((f) => `${lastSegment(f.path)}: ${f.reason}`)
+    .join(between) + (failed.length > 3 ? `${between}And ${formatCount(failed.length - 3)} more` : "");
+
 export function ReviewModal() {
   const { review, staged, reviewPaths, closeReview, toggleStaged, setUndo, indexPath } =
     useWorkspace();
@@ -57,16 +63,23 @@ export function ReviewModal() {
   const [plan, setPlan] = useState<PlanState | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  /** Files the copy check kept. The person can still remove them. */
+  const [kept, setKept] = useState<NativeTrashFailure[]>([]);
   const [working, setWorking] = useState(false);
   const [overrideOpen, setOverrideOpen] = useState(false);
   const [overrides, setOverrides] = useState<Set<string>>(new Set());
   const reqId = useRef(0);
 
   useEffect(() => {
-    if (review !== "clean" || !indexPath) return;
+    if (review !== "clean" || !indexPath) {
+      setError(null);
+      setKept([]);
+      return;
+    }
     const id = ++reqId.current;
+    // The last message stays: this also runs after a removal that went half way,
+    // and what is still here must be on the screen then.
     setLoading(true);
-    setError(null);
     setPlan(null);
     setOverrideOpen(false);
     setOverrides(new Set());
@@ -160,11 +173,41 @@ export function ReviewModal() {
       return next;
     });
 
+  /** Take off the desk exactly what was reviewed and is gone: never the rest of
+   *  the desk, and never something that is still on the disk. */
+  const settle = async (reviewed: typeof inReview, failed: NativeTrashFailure[]) => {
+    const here = new Set(failed.map((f) => f.path));
+    for (const item of reviewed) if (!here.has(item.path)) toggleStaged(item);
+    setKept(failed.filter((f) => f.can_confirm));
+    const stuck = failed.filter((f) => !f.can_confirm);
+    if (stuck.length > 0) {
+      setError(`${formatCount(stuck.length)} could not be removed. ${reasonsOf(stuck, " · ")}`);
+    }
+    if (failed.length === 0) closeReview();
+    await refreshData();
+  };
+
+  const removeKept = async () => {
+    if (!indexPath || working) return;
+    setWorking(true);
+    setError(null);
+    try {
+      const paths = kept.map((f) => f.path);
+      const { failed } = await trashFiles(paths, indexPath, true);
+      await settle(inReview.filter((s) => paths.includes(s.path)), failed);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setWorking(false);
+    }
+  };
+
   const confirm = async () => {
     if (!indexPath || !plan || working) return;
     if (count === 0 && overrideCount === 0) return;
     setWorking(true);
     setError(null);
+    setKept([]);
     try {
       // 1. Plan candidates go through the audited quarantine flow, as today.
       let freed = 0;
@@ -182,41 +225,15 @@ export function ReviewModal() {
           .map((e) => e.id);
       }
 
-      // 2. Explicit user overrides bypass the predicate and go to the recycle bin.
-      let trashFailed: NativeTrashFailure[] = [];
-      if (overrideCount > 0) {
-        const result = await trashFiles(
-          overriddenItems.map((s) => s.path),
-          indexPath
-        );
-        trashFailed = result.failed;
-      }
-
-      if (trashFailed.length > 0) {
-        // Partial result: stay open, keep only the failed overrides checked so a
-        // retry doesn't re-recycle what already went through.
-        const failedSet = new Set(trashFailed.map((f) => f.path));
-        setOverrides(new Set(overriddenItems.filter((s) => failedSet.has(s.path)).map((s) => s.path)));
-        if (entryIds.length > 0) setUndo({ kind: "clean", entryIds, freed });
-        setError(
-          `${formatCount(trashFailed.length)} of ${formatCount(overrideCount)} overrides could not be recycled — ` +
-            trashFailed
-              .slice(0, 3)
-              .map((f) => `${lastSegment(f.path)}: ${f.reason}`)
-              .join(" · ") +
-            (trashFailed.length > 3 ? " · …" : "")
-        );
-        await refreshData();
-        return;
-      }
-
-      // Take off the desk exactly what was reviewed — never the rest of it.
-      for (const item of inReview) toggleStaged(item);
-      closeReview();
-      // Undo covers only the audited cleanup-log entries — recycled overrides
+      // 2. What the person picked by hand goes to the recycle bin.
+      const failed =
+        overrideCount > 0
+          ? (await trashFiles(overriddenItems.map((s) => s.path), indexPath)).failed
+          : [];
+      // Undo covers only the audited cleanup-log entries. Files picked by hand
       // are restored from the Windows Recycle Bin, not from here.
       if (entryIds.length > 0 || freed > 0) setUndo({ kind: "clean", entryIds, freed });
-      await refreshData();
+      await settle(inReview, failed);
     } catch (e) {
       setError(String(e));
     } finally {
@@ -324,6 +341,23 @@ export function ReviewModal() {
               </div>
             ) : null}
 
+            {kept.length > 0 ? (
+              <div
+                role="alert"
+                className="mb-3 flex items-center gap-3 rounded-[9px] border border-line-strong bg-raised px-3 py-2.5 text-115 text-ink-soft"
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="text-125 text-ink">
+                    Kept {formatCount(kept.length)} {kept.length === 1 ? "file" : "files"}
+                  </div>
+                  <div className="mt-0.5 break-words">{reasonsOf(kept, ". ")}.</div>
+                </div>
+                <Button variant="ghost" size="sm" className="flex-none" disabled={working} onClick={() => void removeKept()}>
+                  Remove {kept.length === 1 ? "it" : "them"} too
+                </Button>
+              </div>
+            ) : null}
+
             <SectionLabel className="mb-2.5">Will be removed</SectionLabel>
             {count === 0 ? (
               <div className="mb-4 text-12 text-faint">
@@ -387,7 +421,9 @@ export function ReviewModal() {
                           ? s.reason
                             ? `Bird's Eye won't remove this — ${REASON_LABELS[s.reason] ?? s.reason}`
                             : "Bird's Eye won't remove this — it's in use, a system folder, or you pinned it"
-                          : "Nothing inside this folder is safe to delete"}
+                          : s.kind === "file"
+                            ? "Bird's Eye has no reason of its own to remove this file"
+                            : "Nothing inside this folder is safe to delete"}
                       </div>
                     </div>
                   ))}
@@ -402,7 +438,7 @@ export function ReviewModal() {
                 ) : (
                   <div className="mb-4.5 flex flex-col gap-2">
                     <div className="text-105 leading-relaxed text-dim">
-                      This skips Bird's Eye's safety checks. Files go to the Windows Recycle Bin;
+                      Bird's Eye found no reason why these are safe to remove, so this is your choice. Files go to the Windows Recycle Bin;
                       restore them from there, not from Recently cleaned.
                     </div>
                     {heldBack.map((s) => {

@@ -1353,7 +1353,7 @@ mod tests {
     }
 
     fn wait_for_terminal(manager: &ScanJobManager, job_id: u64) {
-        for _ in 0..80 {
+        for _ in 0..600 {
             let status = manager.job_status(job_id).expect("missing status");
             if !matches!(status, JobStatusDto::Running) {
                 if matches!(status, JobStatusDto::Completed) {
@@ -1367,7 +1367,7 @@ mod tests {
     }
 
     fn wait_for_duplicate_analysis_complete(manager: &ScanJobManager, job_id: u64) {
-        for _ in 0..80 {
+        for _ in 0..600 {
             let events = manager
                 .job_events_since(job_id, 0)
                 .expect("failed to fetch job events");

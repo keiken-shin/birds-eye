@@ -300,15 +300,16 @@ export async function revealInExplorer(path: string): Promise<void> {
   await invoke("reveal_in_explorer", { path });
 }
 
-export type NativeTrashFailure = { path: string; reason: string };
+/** `can_confirm`: only the copy check said no, so the person may still say yes. */
+export type NativeTrashFailure = { path: string; reason: string; can_confirm: boolean };
 
 /**
  * User-override removal to the recycle bin, bypassing the cleanup predicate.
  * Only called from the Review gate's explicit consent flow — never silently.
  */
-export async function trashFiles(paths: string[], indexPath?: string | null) {
+export async function trashFiles(paths: string[], indexPath?: string | null, lastCopyOk = false) {
   return invoke<{ failed: NativeTrashFailure[] }>("trash_files", {
-    request: { paths, index_path: indexPath ?? null },
+    request: { paths, index_path: indexPath ?? null, last_copy_ok: lastCopyOk },
   });
 }
 

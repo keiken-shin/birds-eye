@@ -5,6 +5,7 @@
 //! No code path in this module (or anywhere in `src/ontology/`) hard-deletes or
 //! renames files via `std::fs` — invariant #1.
 
+pub mod copy_guard;
 pub mod executor;
 pub mod path_guard;
 pub mod plans;
