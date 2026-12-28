@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Bird's Eye is being rebuilt</title>
+<style>
+:root{color-scheme:dark;--page:#191817;--line:#2e2c2b;--ink:#f3f1ef;--soft:#b3afac;--dot:#ff6917}
+@media(prefers-color-scheme:light){:root{color-scheme:light;--page:#fbfaf9;--line:#e0dcda;--ink:#1c1a19;--soft:#54504d;--dot:#ec4702}}
+*{box-sizing:border-box;margin:0}
+body{min-height:100vh;display:grid;align-items:center;padding:48px 24px;background:var(--page);color:var(--soft);font:17px/1.6 "Segoe UI Variable Text","Segoe UI",system-ui,sans-serif}
+main{width:100%;max-width:580px;margin:auto;display:grid;gap:18px}
+h1{color:var(--ink);font-size:clamp(32px,7vw,44px);line-height:1.12;letter-spacing:-.03em;font-weight:650}
+h1 span{color:var(--dot)}
+h2{color:var(--ink);font-size:18px;font-weight:600;margin-bottom:6px}
+section{border-top:1px solid var(--line);padding-top:20px;margin-top:8px}
+ul{padding-left:20px;margin:8px 0}li::marker{color:var(--dot)}
+b{color:var(--ink);font-weight:600}
+a{color:var(--ink);text-underline-offset:3px}
+:focus-visible{outline:2px solid var(--ink);outline-offset:3px;border-radius:3px}
+</style>
+</head>
+<body>
+<main>
+<h1>Back soon<span>.</span></h1>
+<p>Hi. I made Bird's Eye to clean up my own PC. It does the job, but it is not as easy to use as I want it to be. So I am rebuilding it, and it will come back with a new name.</p>
+<section>
+<h2>If you already use it</h2>
+<p>It still works, and your files stay where they are. But please avoid two things in version 0.3.0:</p>
+<ul>
+<li>Do not use <b>Remove anyway</b> on a folder.</li>
+<li>Do not say <b>Yes</b> when it asks if a file "was made from" another file.</li>
+</ul>
+<p>Both can offer you files that you still need. I have fixed this, and the fix comes with the next version.</p>
+</section>
+<p>The code is <a href="https://github.com/keiken-shin/birds-eye">on GitHub</a>. If something went wrong for you, <a href="https://github.com/keiken-shin/birds-eye/issues">tell me there</a>.</p>
+</main>
+</body>
+</html>
