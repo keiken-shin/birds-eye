@@ -6,6 +6,7 @@
 //! renames files via `std::fs` — invariant #1.
 
 pub mod executor;
+pub mod path_guard;
 pub mod plans;
 pub mod predicate;
 pub mod restore;

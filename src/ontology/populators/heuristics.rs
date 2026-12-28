@@ -2,6 +2,8 @@
 //! sibling-derivedFrom, cross-folder backupOf, and replaceability inferences.
 
 use crate::ontology::discoveries::{insert_discovery, NewDiscovery};
+use crate::ontology::discoveries_resolve::expire_backwards_questions;
+use crate::ontology::originals::is_original;
 use crate::ontology::populators::{
     emit_property, CostTier, Populator, PopulatorContext, PopulatorError, PopulatorOutcome,
 };
@@ -66,6 +68,7 @@ impl Populator for StructuralHeuristicPopulator {
         let mut last_folder_id = resume_cursor
             .and_then(|cursor| cursor.parse::<i64>().ok())
             .unwrap_or(0);
+        expire_backwards_questions(conn)?;
 
         loop {
             if ctx.is_paused() {
@@ -191,6 +194,9 @@ fn sibling_derivedfrom_match(f1: &SiblingFile, f2: &SiblingFile) -> Option<(f64,
         return None;
     }
     if extensions_equal(f1.extension.as_deref(), f2.extension.as_deref()) {
+        return None;
+    }
+    if is_original(&f2.name) {
         return None;
     }
     if f2.modified_at? <= f1.modified_at? {
@@ -729,6 +735,20 @@ mod tests {
         let derivative = sibling(2, "work.png", Some("png"), 10, Some(100));
 
         assert!(sibling_derivedfrom_match(&source, &derivative).is_none());
+    }
+
+    /// Saving the design again after exporting it makes the original the newer
+    /// file. Dates alone would then call it a copy of its own export.
+    #[test]
+    fn an_original_is_never_derived_from_its_export() {
+        for (original, export) in [("ai", "pdf"), ("psd", "png"), ("docx", "pdf"), ("blend", "mp4"), ("CR2", "jpg")] {
+            let export = sibling(1, &format!("work.{export}"), Some(export), 100, Some(100));
+            let original = sibling(2, &format!("work.{original}"), Some(original), 90, Some(200));
+            assert!(sibling_derivedfrom_match(&export, &original).is_none());
+        }
+        let source = sibling(1, "work.psd", Some("psd"), 100, Some(100));
+        let export = sibling(2, "work.png", Some("png"), 90, Some(200));
+        assert!(sibling_derivedfrom_match(&source, &export).is_some());
     }
 
     #[test]

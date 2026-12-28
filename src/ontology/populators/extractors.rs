@@ -320,8 +320,10 @@ fn decode_utf16_lossy(bytes: &[u8]) -> String {
     let bytes = bytes.strip_prefix(&[0xff, 0xfe]).unwrap_or(bytes);
     let bytes = bytes.strip_prefix(&[0xfe, 0xff]).unwrap_or(bytes);
     let units = bytes
-        .chunks_exact(2)
-        .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes(*pair))
         .collect::<Vec<_>>();
     String::from_utf16_lossy(&units)
 }

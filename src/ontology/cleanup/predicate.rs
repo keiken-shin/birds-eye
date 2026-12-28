@@ -1,6 +1,7 @@
 //! Candidate query over `v_cleanup_candidates` plus scope filtering.
 
-use crate::ontology::cleanup::CleanupCandidate;
+use crate::ontology::cleanup::{reasons, CleanupCandidate};
+use crate::ontology::originals::is_original;
 use crate::ontology::OntologyError;
 use rusqlite::Connection;
 
@@ -14,7 +15,14 @@ pub fn list_all_candidates(conn: &Connection) -> Result<Vec<CleanupCandidate>, O
     let rows = stmt
         .query_map([], row_to_candidate)?
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+    Ok(rows.into_iter().filter(|c| is_admissible(&c.path, &c.reason)).collect())
+}
+
+/// The part of the decision the view cannot make: a file people edit is never
+/// "easy to make again", whatever a recorded fact says. One wrong Yes used to
+/// be enough to put an original here, and that answer may already be stored.
+pub fn is_admissible(path: &str, reason: &str) -> bool {
+    reason != reasons::SAFE_DERIVATIVE || !is_original(path)
 }
 
 /// Apply a scope filter to an already-fetched candidate list.
@@ -163,6 +171,28 @@ mod tests {
         assert_eq!(cands.len(), 1);
         assert_eq!(cands[0].file_id, 2);
         assert_eq!(cands[0].reason, "safe-derivative");
+    }
+
+    /// The wrong Yes may already be stored, at full confidence.
+    #[test]
+    fn an_original_recorded_as_derivative_is_still_not_a_candidate() {
+        let conn = migrated_conn();
+        let export = add_file(&conn, 1, "/root/Portfolio.pdf", 5_000_000);
+        let original = add_file(&conn, 2, "/root/Portfolio.ai", 200_000);
+        set_role(&conn, original, "derivative", 1.0);
+        set_attr(&conn, original, keys::REPLACEABILITY, "regenerable", 0.95);
+        assert_relation(
+            &conn,
+            &NewRelation {
+                subject_id: original,
+                predicate: predicates::DERIVED_FROM,
+                object_id: export,
+                source: "user",
+                confidence: 1.0,
+            },
+        )
+        .unwrap();
+        assert!(list_all_candidates(&conn).unwrap().is_empty());
     }
 
     #[test]

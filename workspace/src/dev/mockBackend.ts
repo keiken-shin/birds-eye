@@ -414,6 +414,7 @@ type LensFix = {
   lifecycle: string | null;
   cleanup_reason: string | null;
   reclaimable_bytes: number;
+  whole_folder: boolean;
   modified_at: number | null;
 };
 
@@ -438,6 +439,7 @@ const lens = (
   lifecycle,
   cleanup_reason: reason,
   reclaimable_bytes: Math.round(reclaimGb * GB),
+  whole_folder: reason !== null,
   modified_at: ageDays === null ? null : NOW - Math.round(ageDays * DAY),
 });
 

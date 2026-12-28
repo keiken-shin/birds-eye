@@ -14,6 +14,7 @@ pub mod entities;
 pub mod errors;
 pub mod negative;
 pub mod orchestrator;
+pub mod originals;
 pub mod pinning;
 pub mod populators;
 pub mod relations;

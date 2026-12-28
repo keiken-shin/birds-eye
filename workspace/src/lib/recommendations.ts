@@ -64,31 +64,60 @@ export function untouchedSince(modifiedAt: number | null): string | null {
 
 const norm = (p: string) => p.replace(/\\/g, "/").replace(/\/+$/, "");
 const isAncestor = (parent: string, child: string) => child.startsWith(parent + "/");
+/** `a/b/c` gives `a/b`, `a`. Takes a normalised path. */
+const ancestorsOf = (path: string) => {
+  const parts = path.split("/");
+  return parts.slice(1).map((_, i) => parts.slice(0, parts.length - 1 - i).join("/"));
+};
 
-/** Lens rows for the given reasons — root excluded, zero-reclaim excluded, shallowest wins. */
+/**
+ * Lens rows for the given reasons. Only folders strictly inside the scanned one:
+ * the index also holds the folders above it, and nothing is known about those.
+ * With no known root, nothing can be shown to be inside it, so nothing is offered.
+ *
+ * A folder where every file can go is one row, and hides the folders inside it.
+ * A folder where only some can go is a row of its own only for the bytes no
+ * deeper row already covers, so nothing is counted twice and nothing is hidden.
+ */
 export function folderRecommendations(
   rows: NativeTreemapLensFolder[],
   reasons: Set<string>,
   rootPath: string | null
 ): RecItem[] {
-  const root = rootPath ? norm(rootPath) : null;
+  if (!rootPath) return [];
+  const root = norm(rootPath).toLowerCase();
   const cands = rows.filter(
     (r) =>
       r.cleanup_reason !== null &&
       reasons.has(r.cleanup_reason) &&
       r.reclaimable_bytes > 0 &&
-      norm(r.folder_path) !== root
+      isAncestor(root, norm(r.folder_path).toLowerCase())
   );
-  const paths = cands.map((r) => norm(r.folder_path));
-  return cands
-    .filter((_, i) => !paths.some((p, k) => k !== i && isAncestor(p, paths[i])))
-    .sort((a, b) => b.reclaimable_bytes - a.reclaimable_bytes)
-    .map((r) => ({
+  const whole = new Set(cands.filter((r) => r.whole_folder).map((r) => norm(r.folder_path)));
+  const covered = new Map<string, number>();
+  const offered: { r: NativeTreemapLensFolder; bytes: number }[] = [];
+  // Deepest first, so what is inside a folder is settled before the folder is.
+  const deepestFirst = cands
+    .map((r) => ({ r, path: norm(r.folder_path) }))
+    .sort((a, b) => b.path.length - a.path.length);
+  for (const { r, path } of deepestFirst) {
+    const parents = ancestorsOf(path);
+    if (parents.some((p) => whole.has(p))) continue;
+    const bytes = r.whole_folder
+      ? r.reclaimable_bytes
+      : r.reclaimable_bytes - (covered.get(path) ?? 0);
+    if (bytes <= 0) continue;
+    offered.push({ r, bytes });
+    for (const p of parents) covered.set(p, (covered.get(p) ?? 0) + bytes);
+  }
+  return offered
+    .sort((a, b) => b.bytes - a.bytes)
+    .map(({ r, bytes }) => ({
       path: r.folder_path,
       name: lastSegment(r.folder_path),
-      bytes: r.reclaimable_bytes,
+      bytes,
       age: untouchedSince(r.modified_at),
-      why: explainFolder(r),
+      why: r.whole_folder ? explainFolder(r) : "Only some files in here can go. The rest stay.",
       verdict: verdictForFolder(r),
       kind: "folder" as const,
       reason: r.cleanup_reason,

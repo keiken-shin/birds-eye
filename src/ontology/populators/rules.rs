@@ -138,7 +138,7 @@ pub fn starter_rules() -> Vec<Rule> {
         },
         Rule {
             id: "rule:ext-design-source",
-            matcher: RuleMatcher::ExtensionIn(&["psd", "ai", "ae", "xd", "aep", "sketch", "fig"]),
+            matcher: RuleMatcher::ExtensionIn(crate::ontology::originals::DESIGN_SOURCES),
             assertion: role("source", 0.85),
         },
         Rule {

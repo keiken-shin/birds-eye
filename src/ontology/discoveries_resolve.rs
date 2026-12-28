@@ -6,9 +6,12 @@
 //! pending confidence >= 0.7 (invariant #7).
 
 use crate::ontology::attrs::{assert_attr, NewAssertion};
-use crate::ontology::discoveries::{get_discovery, list_pending_by_kind, Discovery, DiscoveryStatus};
+use crate::ontology::discoveries::{
+    expire_discovery, get_discovery, list_pending_by_kind, Discovery, DiscoveryStatus,
+};
 use crate::ontology::entities::find_entity_for_file;
 use crate::ontology::negative::reject_pair;
+use crate::ontology::originals::is_original;
 use crate::ontology::relations::{assert_relation, NewRelation};
 use crate::ontology::vocabulary::{keys, predicates};
 use crate::ontology::OntologyError;
@@ -22,6 +25,25 @@ const USER_SOURCE: &str = "user";
 struct DerivedFromPayload {
     derivative_file_id: i64,
     source_file_id: i64,
+    #[serde(default)]
+    derivative_path: String,
+}
+
+/// "Your original was made from its own export." Never true, so never asked.
+fn is_backwards(d: &Discovery) -> bool {
+    d.kind == "derivedFrom-pattern"
+        && serde_json::from_str::<DerivedFromPayload>(&d.payload)
+            .is_ok_and(|p| is_original(&p.derivative_path))
+}
+
+/// Withdraw questions an older version asked the wrong way round.
+pub fn expire_backwards_questions(conn: &Connection) -> Result<(), OntologyError> {
+    for d in list_pending_by_kind(conn, "derivedFrom-pattern", u32::MAX)? {
+        if is_backwards(&d) {
+            expire_discovery(conn, d.id)?;
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Deserialize)]
@@ -170,6 +192,9 @@ pub fn confirm_discovery(conn: &Connection, id: i64) -> Result<(), OntologyError
     if is_non_graduating(&d.kind) {
         return set_status(conn, id, DiscoveryStatus::Confirmed);
     }
+    if is_backwards(&d) {
+        return expire_discovery(conn, id);
+    }
     let (subject, predicate, object, role) = graduation_plan(conn, &d)?;
     if let Some(role) = role {
         assert_user_role(conn, subject, role)?;
@@ -223,6 +248,7 @@ fn median_confidence(discoveries: &[Discovery]) -> f32 {
 pub fn confirm_discoveries_by_kind(conn: &Connection, kind: &str) -> Result<u32, OntologyError> {
     // u32::MAX is an intentional "no limit / fetch all" sentinel — we need the
     // full population to compute the pattern-level median before graduating.
+    expire_backwards_questions(conn)?;
     let pending = list_pending_by_kind(conn, kind, u32::MAX)?;
     if pending.is_empty() {
         return Ok(0);
@@ -340,6 +366,40 @@ mod tests {
             get_discovery(&conn, d.id).unwrap().unwrap().status,
             DiscoveryStatus::Confirmed
         );
+    }
+
+    /// An index from an older version can still hold the backwards question. A
+    /// Yes, or a Yes to all, must withdraw it and record nothing.
+    #[test]
+    fn a_backwards_question_is_withdrawn_and_never_believed() {
+        let conn = migrated_conn();
+        seed_file(&conn, 1, "/a/Portfolio.pdf");
+        seed_file(&conn, 2, "/a/Portfolio.ai");
+        let ask = || {
+            insert_discovery(
+                &conn,
+                &NewDiscovery {
+                    kind: "derivedFrom-pattern",
+                    payload_json: r#"{"derivative_file_id":2,"source_file_id":1,"derivative_path":"/a/Portfolio.ai","source_path":"/a/Portfolio.pdf","size_ratio":0.9}"#,
+                    confidence: 0.9,
+                    potential_bytes_unlocked: 100,
+                },
+            )
+            .unwrap()
+            .id
+        };
+
+        let one = ask();
+        confirm_discovery(&conn, one).unwrap();
+        let all = ask();
+        assert_eq!(confirm_discoveries_by_kind(&conn, "derivedFrom-pattern").unwrap(), 0);
+
+        for id in [one, all] {
+            assert_eq!(get_discovery(&conn, id).unwrap().unwrap().status, DiscoveryStatus::Expired);
+        }
+        let design = find_entity_for_file(&conn, 2).unwrap().unwrap();
+        assert!(crate::ontology::attrs::resolve_attr(&conn, design.id, keys::ROLE).unwrap().is_none());
+        assert!(outbound(&conn, design.id, predicates::DERIVED_FROM).unwrap().is_empty());
     }
 
     #[test]

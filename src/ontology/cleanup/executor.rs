@@ -6,6 +6,7 @@
 //! it is injected via `Trasher` so it is testable without an OS recycle bin.
 
 use crate::ontology::attrs::resolve_attr;
+use crate::ontology::cleanup::path_guard;
 use crate::ontology::cleanup::plans::{candidates_for_plan, get_plan, set_plan_status};
 use crate::ontology::cleanup::{unix_now, CleanupCandidate, GatingFacts};
 use crate::ontology::vocabulary::keys;
@@ -30,6 +31,9 @@ pub struct SystemTrasher;
 
 impl Trasher for SystemTrasher {
     fn send_to_trash(&self, path: &Path) -> Result<(), String> {
+        if let Some(reason) = path_guard::system_refusal(path) {
+            return Err(reason);
+        }
         trash::delete(path).map_err(|e| e.to_string())
     }
 }

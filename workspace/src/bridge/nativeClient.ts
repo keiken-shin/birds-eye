@@ -524,6 +524,9 @@ export type NativeTreemapLensFolder = {
   lifecycle: string | null;
   cleanup_reason: string | null;
   reclaimable_bytes: number;
+  /** True only when every file under this folder can go. When false, the folder
+   *  holds something to keep and must never be called safe as a whole. */
+  whole_folder: boolean;
   /** Unix seconds: the newest modified time anywhere in this folder's subtree —
    *  "how long since you touched it" for the recommendation row. Null when
    *  nothing under it carries a timestamp. */

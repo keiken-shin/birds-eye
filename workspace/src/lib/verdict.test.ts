@@ -7,6 +7,7 @@ const row = (over: Partial<Parameters<typeof verdictForFolder>[0]> = {}) => ({
   lifecycle: null,
   cleanup_reason: null,
   reclaimable_bytes: 0,
+  whole_folder: true,
   ...over,
 });
 
@@ -15,6 +16,12 @@ describe("verdictForFolder", () => {
     for (const r of ["safe-derivative", "redundant-backup", "scratch"]) {
       expect(verdictForFolder(row({ cleanup_reason: r, reclaimable_bytes: 100 }))).toBe("safe");
     }
+  });
+
+  it("never calls a folder safe when something in it must stay", () => {
+    expect(
+      verdictForFolder(row({ cleanup_reason: "scratch", reclaimable_bytes: 100, whole_folder: false }))
+    ).toBe("review");
   });
 
   it("maps finished-project-cruft to review", () => {

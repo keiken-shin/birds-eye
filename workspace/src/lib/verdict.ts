@@ -14,7 +14,7 @@ const PROTECTED_ROLES = new Set(["source", "system", "asset", "tool"]);
 
 export function verdictForFolder(row: Pick<
   NativeTreemapLensFolder,
-  "role" | "replaceability" | "lifecycle" | "cleanup_reason" | "reclaimable_bytes"
+  "role" | "replaceability" | "lifecycle" | "cleanup_reason" | "reclaimable_bytes" | "whole_folder"
 >): Verdict {
   // Hard-excluded → protected (never auto-staged), matching the schema's hard_excluded CTE.
   if (
@@ -24,7 +24,11 @@ export function verdictForFolder(row: Pick<
   ) {
     return "protected";
   }
-  if (row.cleanup_reason && SAFE_REASONS.has(row.cleanup_reason)) return "safe";
+  // "Safe to delete" is said about the folder, so it must be true of every file
+  // in it. A project with a cache inside is not a cache.
+  if (row.cleanup_reason && SAFE_REASONS.has(row.cleanup_reason)) {
+    return row.whole_folder ? "safe" : "review";
+  }
   if (row.cleanup_reason === "finished-project-cruft") return "review";
   if (row.reclaimable_bytes > 0) return "review";
   return "keep";

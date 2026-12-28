@@ -6,13 +6,17 @@ use crate::ontology::catalog::payload::RELOCATION_KIND;
 use crate::ontology::catalog::relocation_log::{
     recently_moved, restore_move_with, RelocationLogEntry,
 };
-use crate::ontology::cleanup::executor::{execute_plan_with, CleanupResult, SystemTrasher, DEFAULT_RETENTION_DAYS};
+use crate::ontology::cleanup::executor::{
+    execute_plan_with, CleanupResult, SystemTrasher, Trasher, DEFAULT_RETENTION_DAYS,
+};
 use crate::ontology::cleanup::plans::{candidates_for_plan, create_plan, CleanupScope};
-use crate::ontology::cleanup::predicate::list_all_candidates;
+use crate::ontology::cleanup::path_guard;
+use crate::ontology::cleanup::predicate::{is_admissible, list_all_candidates};
 use crate::ontology::cleanup::restore::{recently_cleaned, restore_with, CleanupLogEntry, SystemRestorer};
 use crate::ontology::cleanup::CleanupCandidate;
 use crate::ontology::discoveries::{list_pending_by_kind, Discovery};
 use crate::ontology::discoveries_resolve::{
+    expire_backwards_questions,
     confirm_discoveries_by_kind, confirm_discovery, reject_discoveries_by_kind, reject_discovery,
 };
 use crate::ontology::enabled;
@@ -252,6 +256,10 @@ pub struct TreemapLensFolderDto {
     pub lifecycle: Option<String>,
     pub cleanup_reason: Option<String>,
     pub reclaimable_bytes: i64,
+    /// True only when every file under this folder is a cleanup candidate. One
+    /// source file beside a cache makes this false, and the folder must then
+    /// never be called safe to delete as a whole.
+    pub whole_folder: bool,
     /// The newest `modified_at` (unix seconds) among every file anywhere in
     /// this folder's subtree -- "how long since you touched it" for the
     /// recommendation row. `None` when nothing under the folder carries a
@@ -260,14 +268,47 @@ pub struct TreemapLensFolderDto {
 }
 
 pub fn trash_files(request: TrashFilesRequest) -> TrashFilesResponse {
+    trash_files_with(request, &SystemTrasher)
+}
+
+fn trash_files_with(request: TrashFilesRequest, trasher: &dyn Trasher) -> TrashFilesResponse {
     let mut failed = Vec::new();
     let mut trashed = Vec::new();
+
+    // The path guard asks one question of every path: is this inside the folder
+    // that was scanned? No index means no answer, and no answer means no.
+    //
+    // `exists` first, because opening a missing index would create an empty one.
+    let conn = request
+        .index_path
+        .as_ref()
+        .filter(|index_path| index_path.exists())
+        .and_then(|index_path| crate::index::open_index_connection(index_path).ok());
+    let mut refused: HashMap<String, String> = HashMap::new();
+    for path in &request.paths {
+        let reason = match &conn {
+            Some(conn) => path_guard::refusal(conn, Path::new(path)),
+            None => Some("the scan this came from could not be opened, so nothing was removed".to_owned()),
+        };
+        if let Some(reason) = reason {
+            refused.insert(path.clone(), reason);
+        }
+    }
+    drop(conn);
+
     // We call delete() per path (not delete_all) so one failure does not abort the rest.
     for path in &request.paths {
-        if let Err(error) = trash::delete(path) {
+        if let Some(reason) = refused.get(path) {
             failed.push(TrashFailure {
                 path: path.clone(),
-                reason: error.to_string(),
+                reason: reason.clone(),
+            });
+            continue;
+        }
+        if let Err(reason) = trasher.send_to_trash(Path::new(path)) {
+            failed.push(TrashFailure {
+                path: path.clone(),
+                reason,
             });
         } else {
             trashed.push(path.clone());
@@ -378,6 +419,13 @@ pub(crate) fn move_files(request: MoveFilesRequest) -> MoveFilesResponse {
 
     for spec in &request.moves {
         let to = Path::new(&spec.to);
+        if let Some(reason) = path_guard::system_refusal(Path::new(&spec.from)) {
+            failed.push(MoveFailure {
+                path: spec.from.clone(),
+                reason,
+            });
+            continue;
+        }
         if to.exists() {
             failed.push(MoveFailure {
                 path: spec.from.clone(),
@@ -417,35 +465,72 @@ pub(crate) fn move_files(request: MoveFilesRequest) -> MoveFilesResponse {
     }
 }
 
-/// Cross-volume fallback: copy to a temporary name beside the destination, then
-/// rename it into place, then remove the source.
-///
-/// The rollback closure handles a *returned* error. It cannot handle the process
-/// dying mid-copy — and a half-written file at `to` is worse than no file,
-/// because the `to.exists()` guard above then refuses every retry forever. A
-/// safety check that permanently blocks the operation it was protecting is not a
-/// safety check.
+/// Cross-volume fallback: copy to a temporary name beside the destination,
+/// prove the copy is whole, rename it into place, and only then remove the
+/// source.
 ///
 /// Renaming within a volume is atomic, so `to` either does not exist or is the
-/// whole file. A leftover `.beparked` is inert, obviously machine-made, and safe
-/// to delete on sight.
+/// whole file. A leftover `.beparked` from a crash is inert, obviously
+/// machine-made, and safe to delete on sight. Because the copy is never written
+/// at `to`, a file found there belongs to somebody else and is left alone.
 ///
-/// ponytail: this closes crash-during-copy. A crash after the rename but before
-/// `remove_file` leaves the same bytes at both ends — duplication, not loss or
-/// truncation — and the retry still refuses. Closing that needs a real move
-/// journal, which only earns its keep if multi-GB moves become routine.
+/// ponytail: a crash after the rename but before `remove_file` leaves the same
+/// bytes at both ends -- duplication, not loss -- and the retry refuses. Closing
+/// that needs a move journal. `rename` also replaces a file that appears at `to`
+/// in the instant after the check; closing that needs MoveFileEx without the
+/// replace flag.
 fn copy_then_remove(from: &Path, to: &Path) -> std::io::Result<()> {
     let mut parked = to.as_os_str().to_owned();
     parked.push(".beparked");
     let parked = PathBuf::from(parked);
 
     std::fs::copy(from, &parked)
-        .and_then(|_| std::fs::rename(&parked, to))
-        .and_then(|_| std::fs::remove_file(from))
+        .and_then(|_| verify_copy(from, &parked))
+        .and_then(|()| {
+            if to.exists() {
+                return Err(std::io::Error::other("destination already exists"));
+            }
+            std::fs::rename(&parked, to)
+        })
         .inspect_err(|_| {
             let _ = std::fs::remove_file(&parked);
-            let _ = std::fs::remove_file(to);
-        })
+        })?;
+    std::fs::remove_file(from).inspect_err(|_| {
+        let _ = std::fs::remove_file(to);
+    })
+}
+
+/// Err unless `copy` is on the disk and holds exactly the bytes of `from`.
+fn verify_copy(from: &Path, copy: &Path) -> std::io::Result<()> {
+    // Push the copy out of the write cache first. A read-only file cannot be
+    // opened for this; it is still compared below.
+    if let Ok(file) = std::fs::OpenOptions::new().write(true).open(copy) {
+        file.sync_all()?;
+    }
+    if same_bytes(from, copy)? {
+        Ok(())
+    } else {
+        Err(std::io::Error::other("the copy did not match the original, so the original was kept"))
+    }
+}
+
+fn same_bytes(left: &Path, right: &Path) -> std::io::Result<bool> {
+    use std::io::Read;
+    const BLOCK: u64 = 128 * 1024;
+    let (mut left, mut right) = (std::fs::File::open(left)?, std::fs::File::open(right)?);
+    let (mut a, mut b) = (Vec::new(), Vec::new());
+    loop {
+        a.clear();
+        b.clear();
+        left.by_ref().take(BLOCK).read_to_end(&mut a)?;
+        right.by_ref().take(BLOCK).read_to_end(&mut b)?;
+        if a != b {
+            return Ok(false);
+        }
+        if a.is_empty() {
+            return Ok(true);
+        }
+    }
 }
 
 /// Build a draft cleanup plan from a scope and return its live candidate preview.
@@ -623,12 +708,14 @@ fn treemap_lens_data_for_conn(conn: &Connection) -> rusqlite::Result<Vec<Treemap
     let folder_set: std::collections::HashSet<&str> =
         folder_paths.iter().map(String::as_str).collect();
 
+    let roots = path_guard::scan_roots(conn);
     let mut role = DominantByFolder::default();
     let mut replaceability = DominantByFolder::default();
     let mut lifecycle = DominantByFolder::default();
     let mut cleanup_reason = DominantByFolder::default();
     let mut reclaimable: HashMap<String, i64> = HashMap::new();
     let mut newest_modified: HashMap<String, i64> = HashMap::new();
+    let mut files_that_stay: HashMap<String, i64> = HashMap::new();
 
     // f.modified_at rides along on the same per-file pass already fetching
     // role/replaceability/lifecycle -- no new scan, join, or sort, so
@@ -651,7 +738,7 @@ fn treemap_lens_data_for_conn(conn: &Connection) -> rusqlite::Result<Vec<Treemap
                  ORDER BY pa.confidence DESC, pa.asserted_at DESC LIMIT 1) AS lifecycle,
                 f.modified_at AS modified_at
          FROM files f
-         JOIN ontology_entities e ON e.kind = 'File' AND e.linked_file_id = f.id
+         LEFT JOIN ontology_entities e ON e.kind = 'File' AND e.linked_file_id = f.id
          WHERE f.deleted_at IS NULL",
     )?;
     let rows = stmt.query_map([], |row| {
@@ -671,6 +758,7 @@ fn treemap_lens_data_for_conn(conn: &Connection) -> rusqlite::Result<Vec<Treemap
             if !folder_set.contains(ancestor) {
                 continue;
             }
+            *files_that_stay.entry(ancestor.to_owned()).or_insert(0) += 1;
             role.add(ancestor, row_role.as_deref(), size);
             replaceability.add(ancestor, row_replaceability.as_deref(), size);
             lifecycle.add(ancestor, row_lifecycle.as_deref(), size);
@@ -702,10 +790,17 @@ fn treemap_lens_data_for_conn(conn: &Connection) -> rusqlite::Result<Vec<Treemap
 
     for row in rows {
         let (file_path, reason, bytes) = row?;
+        if !is_admissible(&file_path, &reason) {
+            continue;
+        }
         for ancestor in path_ancestors(&file_path) {
-            if !folder_set.contains(ancestor) {
+            // A folder above the scanned one is only there to give the tree a
+            // trunk. Nothing is known about the rest of it, so it can never be
+            // something to clean up.
+            if !folder_set.contains(ancestor) || path_guard::is_above_scan(ancestor, &roots) {
                 continue;
             }
+            *files_that_stay.entry(ancestor.to_owned()).or_insert(0) -= 1;
             cleanup_reason.add(ancestor, Some(&reason), bytes);
             *reclaimable.entry(ancestor.to_owned()).or_insert(0) += bytes;
         }
@@ -719,6 +814,7 @@ fn treemap_lens_data_for_conn(conn: &Connection) -> rusqlite::Result<Vec<Treemap
             lifecycle: lifecycle.get(&folder_path),
             cleanup_reason: cleanup_reason.get(&folder_path),
             reclaimable_bytes: reclaimable.get(&folder_path).copied().unwrap_or(0),
+            whole_folder: files_that_stay.get(&folder_path) == Some(&0),
             modified_at: newest_modified.get(&folder_path).copied(),
             folder_path,
         })
@@ -1250,6 +1346,7 @@ pub struct ResolveDiscoveryKindRequest {
 
 pub fn discoveries(request: DiscoveriesRequest) -> Result<Vec<Discovery>, String> {
     let conn = crate::index::open_index_connection(&request.index_path).map_err(|e| e.to_string())?;
+    expire_backwards_questions(&conn).map_err(|e| e.to_string())?;
     list_pending_by_kind(&conn, &request.kind, request.limit).map_err(|e| e.to_string())
 }
 
@@ -2115,6 +2212,157 @@ mod tests {
         assert_eq!(response.failed[0].path, "/this/path/does/not/exist/xyz.bin");
     }
 
+    /// One changed byte past the first block, and a file cut short, are not copies.
+    #[test]
+    fn same_bytes_sees_a_late_change_and_a_short_copy() {
+        let root = test_root("same-bytes");
+        fs::create_dir_all(&root).expect("create root");
+        let body = vec![7_u8; 300_000];
+        let mut late = body.clone();
+        late[299_999] = 8;
+        for (name, content, same) in [("copy", &body[..], true), ("late", &late, false), ("short", &body[..131_072], false)] {
+            write_file(&root.join("original"), &body);
+            write_file(&root.join(name), content);
+            assert_eq!(same_bytes(&root.join("original"), &root.join(name)).unwrap(), same, "{name}");
+        }
+        cleanup(&root);
+    }
+
+    /// Records what it was asked to remove, and removes nothing.
+    #[derive(Default)]
+    struct WitnessTrasher(std::cell::RefCell<Vec<PathBuf>>);
+
+    impl Trasher for WitnessTrasher {
+        fn send_to_trash(&self, path: &Path) -> Result<(), String> {
+            self.0.borrow_mut().push(path.to_path_buf());
+            Ok(())
+        }
+    }
+
+    fn record_scan_of(index_path: &Path, root: &Path) {
+        let conn = rusqlite::Connection::open(index_path).expect("open index");
+        conn.execute(
+            "INSERT INTO scan_sessions (root_path, started_at, status) VALUES (?1, 0, 'finished')",
+            rusqlite::params![root.to_string_lossy()],
+        )
+        .expect("record scan");
+    }
+
+    /// The whole batch the review screen could send, right and wrong mixed. Only
+    /// the file inside the scanned folder may reach the recycle bin.
+    #[test]
+    fn trash_files_lets_through_only_what_is_inside_the_scan() {
+        let root = test_root("trash-guard");
+        let scanned = root.join("scanned");
+        fs::create_dir_all(&scanned).expect("create scanned folder");
+        let index_path = root.join("index.sqlite");
+        let inside = scanned.join("inside.txt");
+        let outside = root.join("outside.txt");
+        write_file(&inside, b"x");
+        write_file(&outside, b"x");
+        drop(IndexWriter::open(&index_path).expect("create index"));
+        record_scan_of(&index_path, &scanned);
+
+        let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap();
+        let text = |path: &Path| path.to_string_lossy().into_owned();
+        let bad = [text(&outside), text(&scanned), text(&root), home];
+        let mut paths = bad.to_vec();
+        paths.push(text(&inside));
+
+        let witness = WitnessTrasher::default();
+        let response = trash_files_with(
+            TrashFilesRequest { paths: paths.clone(), index_path: Some(index_path) },
+            &witness,
+        );
+        assert_eq!(*witness.0.borrow(), vec![inside.clone()]);
+        let refused: Vec<&str> = response.failed.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(refused, bad.iter().map(String::as_str).collect::<Vec<_>>());
+
+        // With no scan to check against, nothing at all goes.
+        for index_path in [None, Some(root.join("missing.sqlite"))] {
+            let witness = WitnessTrasher::default();
+            let response = trash_files_with(
+                TrashFilesRequest { paths: paths.clone(), index_path },
+                &witness,
+            );
+            assert!(witness.0.borrow().is_empty());
+            assert_eq!(response.failed.len(), paths.len());
+        }
+        assert!(!root.join("missing.sqlite").exists(), "asking must not create an index");
+        cleanup(&root);
+    }
+
+    /// Scanning `/home/me/test` stores rows for `/home` and `/home/me` too. They
+    /// must not look like something to clean up.
+    #[test]
+    fn treemap_lens_offers_nothing_above_the_scanned_folder() {
+        use crate::ontology::vocabulary::EntityKind;
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        for (_, sql) in crate::index::schema::ALL_MIGRATIONS {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO scan_sessions (root_path, started_at, status) VALUES ('/home/me/test', 0, 'finished');
+             INSERT INTO folders (id, parent_id, path, name, depth, indexed_at) VALUES
+               (1, NULL, '/home', 'home', 0, 0), (2, 1, '/home/me', 'me', 1, 0),
+               (3, 2, '/home/me/test', 'test', 2, 0), (4, 3, '/home/me/test/cache', 'cache', 3, 0);
+             INSERT INTO files (id, folder_id, path, name, size, indexed_at)
+               VALUES (1, 4, '/home/me/test/cache/a.js', 'a.js', 100, 0);",
+        )
+        .unwrap();
+        let file = upsert_entity(&conn, EntityKind::File, "/home/me/test/cache/a.js", Some(1), None, None).unwrap();
+        assert_attr(
+            &conn,
+            file.id,
+            &NewAssertion { key: keys::ROLE, value: "scratch", source: "rule:test", confidence: 0.95, display_in_global_views: true },
+        )
+        .unwrap();
+
+        let offered: Vec<String> = treemap_lens_data_for_conn(&conn)
+            .unwrap()
+            .into_iter()
+            .filter(|folder| folder.cleanup_reason.is_some() || folder.reclaimable_bytes > 0)
+            .map(|folder| folder.folder_path)
+            .collect();
+        assert_eq!(offered, ["/home/me/test", "/home/me/test/cache"]);
+    }
+
+    /// A project folder with a cache in it was once "a build cache, safe to
+    /// delete", source code and all.
+    #[test]
+    fn a_folder_is_whole_only_when_every_file_in_it_can_go() {
+        use crate::ontology::vocabulary::EntityKind;
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        for (_, sql) in crate::index::schema::ALL_MIGRATIONS {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO folders (id, parent_id, path, name, depth, indexed_at) VALUES
+               (1, NULL, '/site', 'site', 0, 0), (2, 1, '/site/cache', 'cache', 1, 0),
+               (3, 1, '/site/src', 'src', 1, 0);
+             INSERT INTO files (id, folder_id, path, name, size, indexed_at) VALUES
+               (1, 2, '/site/cache/a.js', 'a.js', 100, 0),
+               (2, 3, '/site/src/main.ts', 'main.ts', 1, 0);",
+        )
+        .unwrap();
+        let file = upsert_entity(&conn, EntityKind::File, "/site/cache/a.js", Some(1), None, None).unwrap();
+        assert_attr(
+            &conn,
+            file.id,
+            &NewAssertion { key: keys::ROLE, value: "scratch", source: "rule:test", confidence: 0.95, display_in_global_views: true },
+        )
+        .unwrap();
+
+        // main.ts has no entity at all: a file nothing is known about must count.
+        let whole: Vec<(String, bool)> = treemap_lens_data_for_conn(&conn)
+            .unwrap()
+            .into_iter()
+            .map(|folder| (folder.folder_path, folder.whole_folder))
+            .collect();
+        let expected = [("/site", false), ("/site/cache", true), ("/site/src", false)];
+        assert_eq!(whole, expected.map(|(path, whole)| (path.to_owned(), whole)));
+    }
+
     #[test]
     fn reveal_target_path_falls_back_to_existing_parent_for_missing_file() {
         let root = test_root("reveal-target");
@@ -2185,24 +2433,76 @@ mod tests {
         cleanup(&root);
     }
 
+    /// The copy is written beside the destination, never at it. So a file found
+    /// at the destination is somebody else's, and no failure may remove it.
     #[test]
-    fn copy_then_remove_rolls_back_whatever_is_at_the_destination_when_copy_fails() {
-        let root = test_root("copy-rollback-on-copy-failure");
+    fn copy_then_remove_never_touches_a_file_already_at_the_destination() {
+        let root = test_root("copy-keeps-destination");
         fs::create_dir_all(&root).expect("create root");
-
-        let from = root.join("missing-source.bin"); // never created: copy fails immediately.
         let to = root.join("dest.bin");
-        // Simulate a truncated file left behind by an earlier failed attempt —
-        // exactly what a mid-copy failure (e.g. a full destination disk) can
-        // leave. Before this fix, a copy error never ran the rollback (it was
-        // nested inside the remove_file call, which a copy error short-circuits
-        // past), so this garbage would still be sitting at `to` afterward.
-        write_file(&to, b"partial-garbage");
+        write_file(&to, b"somebody else's file");
 
-        let result = copy_then_remove(&from, &to);
+        assert!(copy_then_remove(&root.join("missing.bin"), &to).is_err());
+        assert_eq!(fs::read(&to).unwrap(), b"somebody else's file");
 
-        assert!(result.is_err(), "copying a missing source must fail");
-        assert!(!to.exists(), "a stale/partial destination must be rolled back when copy fails");
+        let from = root.join("source.bin");
+        write_file(&from, b"payload");
+        assert!(copy_then_remove(&from, &to).is_err());
+        assert_eq!(fs::read(&to).unwrap(), b"somebody else's file");
+        assert_eq!(fs::read(&from).unwrap(), b"payload", "the source must survive");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2, "no parked copy may remain");
+
+        cleanup(&root);
+    }
+
+    #[test]
+    fn copy_then_remove_moves_the_whole_file() {
+        let root = test_root("copy-moves");
+        fs::create_dir_all(&root).expect("create root");
+        let (from, to) = (root.join("a.bin"), root.join("b.bin"));
+        write_file(&from, &[7_u8; 300_000]);
+
+        copy_then_remove(&from, &to).expect("move");
+        assert_eq!(fs::read(&to).unwrap(), vec![7_u8; 300_000]);
+        assert!(!from.exists());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1, "no parked copy may remain");
+
+        cleanup(&root);
+    }
+
+    /// The source is deleted on the strength of this answer.
+    #[test]
+    fn a_copy_that_differs_by_one_byte_is_not_a_copy() {
+        let root = test_root("copy-verify");
+        fs::create_dir_all(&root).expect("create root");
+        let (from, copy) = (root.join("a.bin"), root.join("b.bin"));
+        write_file(&from, b"payload");
+        write_file(&copy, b"payload");
+        assert!(verify_copy(&from, &copy).is_ok());
+        write_file(&copy, b"paylaod");
+        assert!(verify_copy(&from, &copy).is_err());
+
+        cleanup(&root);
+    }
+
+    #[test]
+    fn move_files_leaves_system_and_home_folders_alone() {
+        // Checked before anything is touched, and the destination's parent is a
+        // file, so even a broken guard could not move the folder.
+        let root = test_root("move-guard");
+        fs::create_dir_all(&root).expect("create root");
+        let blocker = root.join("blocker");
+        write_file(&blocker, b"x");
+        let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap();
+        let response = move_files(MoveFilesRequest {
+            moves: vec![MoveSpec {
+                from: home,
+                to: blocker.join("home").to_string_lossy().to_string(),
+            }],
+            index_path: None,
+        });
+        assert_eq!(response.moved, 0);
+        assert!(response.failed[0].reason.contains("system or home folder"), "{}", response.failed[0].reason);
 
         cleanup(&root);
     }

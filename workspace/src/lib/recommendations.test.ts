@@ -18,6 +18,7 @@ const row = (over: Partial<NativeTreemapLensFolder>): NativeTreemapLensFolder =>
   lifecycle: null,
   cleanup_reason: "scratch",
   reclaimable_bytes: 100,
+  whole_folder: true,
   modified_at: null,
   ...over,
 });
@@ -75,6 +76,47 @@ describe("which folders make the list", () => {
       "target",
       "node_modules",
     ]);
+  });
+
+  // Scanning one small folder used to put C:\\Users on the clean-up list.
+  it("never offers a folder above the scanned one", () => {
+    const deep = [
+      row({ folder_path: "C:\\Users", reclaimable_bytes: 900 }),
+      row({ folder_path: "C:\\Users\\me", reclaimable_bytes: 900 }),
+      row({ folder_path: "C:\\Users\\me\\test", reclaimable_bytes: 900 }),
+      row({ folder_path: "C:\\Users\\me\\test\\cache", reclaimable_bytes: 900 }),
+      row({ folder_path: "C:\\Users\\me\\test-2", reclaimable_bytes: 900 }),
+    ];
+    expect(topRecommendations(deep, "c:\\users\\me\\test").map((r) => r.name)).toEqual(["cache"]);
+  });
+
+  // "Projects: a build cache, safe to delete" once meant source code too.
+  it("offers the cache, not the project around it", () => {
+    const site = [
+      row({ folder_path: "C:\\r\\Projects", whole_folder: false }),
+      row({ folder_path: "C:\\r\\Projects\\site", whole_folder: false }),
+      row({ folder_path: "C:\\r\\Projects\\site\\node_modules" }),
+      row({ folder_path: "C:\\r\\Projects\\site\\node_modules\\lib" }),
+    ];
+    const items = topRecommendations(site, "C:\\r");
+    expect(items.map((r) => [r.name, r.verdict])).toEqual([["node_modules", "safe"]]);
+  });
+
+  it("offers loose files under their folder, says so, and counts nothing twice", () => {
+    const art = [
+      row({ folder_path: "C:\\r\\Art", whole_folder: false, reclaimable_bytes: 130 }),
+      row({ folder_path: "C:\\r\\Art\\cache", reclaimable_bytes: 100 }),
+    ];
+    const items = topRecommendations(art, "C:\\r");
+    expect(items.map((r) => [r.name, r.bytes, r.verdict])).toEqual([
+      ["cache", 100, "safe"],
+      ["Art", 30, "review"],
+    ]);
+    expect(items[1].why).toMatch(/only some/i);
+  });
+
+  it("offers nothing when the scanned folder is not known", () => {
+    expect(topRecommendations(rows, null)).toEqual([]);
   });
 
   it("filters by reason", () => {
